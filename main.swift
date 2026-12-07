@@ -1,5 +1,6 @@
 import Cocoa
 import WebKit
+import PDFKit
 
 // MARK: - Preferences
 
@@ -203,6 +204,14 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     var templateURL: URL?
     var renderWork: DispatchWorkItem?
     var highlighter: Highlighter!
+    var texContainer: NSView?
+    var pdfView: PDFView?
+    var texError: NSTextField?
+    var texTmp: URL?
+    var texBusy = false
+    var texDirty = false
+    var texWork: DispatchWorkItem?
+    var previewOn: Bool { web != nil || texContainer != nil }
     var textView: EditorTextView!
     var ruler: LineNumberRuler!
 
@@ -300,6 +309,9 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     // MARK: Markdown preview
 
     func setPreview(_ on: Bool) {
+        if on && previewOn { return }
+        if on, Lang.detect(document?.fileURL) == .latex { startTeX(); return }
+        if !on { stopTeX() }
         if on, web == nil {
             let w = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
             w.navigationDelegate = self
@@ -308,7 +320,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             split.adjustSubviews()
             split.setPosition(split.bounds.width / 2, ofDividerAt: 0)
             let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ed-preview-\(UUID().uuidString).html")
-            try? Markdown.page().write(to: url, atomically: true, encoding: .utf8)
+            try? Markdown.page(katexDir: Bundle.main.resourceURL?.appendingPathComponent("katex")).write(to: url, atomically: true, encoding: .utf8)
             templateURL = url
             webReady = false
             w.loadFileURL(url, allowingReadAccessTo: URL(fileURLWithPath: "/"))
@@ -322,9 +334,100 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         }
     }
 
-    @objc func toggleMarkdownPreview(_ sender: Any?) { setPreview(web == nil) }
+    @objc func toggleMarkdownPreview(_ sender: Any?) { setPreview(!previewOn) }
+
+    // MARK: LaTeX preview
+
+    func startTeX() {
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 400))
+        let v = PDFView(frame: box.bounds)
+        v.autoresizingMask = [.width, .height]
+        v.autoScales = true
+        v.displayMode = .singlePageContinuous
+        let l = NSTextField(wrappingLabelWithString: "")
+        l.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        l.textColor = .white
+        l.drawsBackground = true
+        l.backgroundColor = NSColor.systemRed.withAlphaComponent(0.9)
+        l.isSelectable = true
+        l.lineBreakMode = .byCharWrapping
+        l.maximumNumberOfLines = 0
+        l.autoresizingMask = [.width, .maxYMargin]
+        l.isHidden = true
+        box.addSubview(v)
+        box.addSubview(l)
+        texContainer = box; pdfView = v; texError = l
+        texTmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ed3z-tex-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: texTmp!, withIntermediateDirectories: true)
+        split.addArrangedSubview(box)
+        split.adjustSubviews()
+        split.setPosition(split.bounds.width / 2, ofDividerAt: 0)
+        compileTeX()
+    }
+
+    func stopTeX() {
+        guard let box = texContainer else { return }
+        texWork?.cancel()
+        box.removeFromSuperview()
+        texContainer = nil; pdfView = nil; texError = nil
+        if let t = texTmp { try? FileManager.default.removeItem(at: t) }
+        texTmp = nil
+    }
+
+    func scheduleTeX() {
+        texWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in self?.compileTeX() }
+        texWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: w)
+    }
+
+    func compileTeX() {
+        guard let doc = document as? Document, let tmp = texTmp, texContainer != nil else { return }
+        if texBusy { texDirty = true; return }
+        texBusy = true
+        texDirty = false
+        let src = doc.storage.string
+        let dir = doc.fileURL?.deletingLastPathComponent()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = TeX.build(source: src, workDir: dir, tmp: tmp)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.texBusy = false
+                self.showTeX(result)
+                if self.texDirty { self.compileTeX() }
+            }
+        }
+    }
+
+    func showTeX(_ r: TeX.Result) {
+        guard let v = pdfView, let l = texError else { return }
+        if let data = r.pdf, let newDoc = PDFDocument(data: data) {
+            var idx = 0
+            var pt = CGPoint.zero
+            if let old = v.document, let page = v.currentPage, let d = v.currentDestination {
+                idx = old.index(for: page); pt = d.point
+            }
+            v.document = newDoc
+            if let page = newDoc.page(at: min(idx, newDoc.pageCount - 1)) {
+                v.go(to: PDFDestination(page: page, at: pt))
+            }
+            l.isHidden = true
+        } else {
+            l.stringValue = r.message ?? "Build failed."
+            let w = max(l.superview?.bounds.width ?? 400, 100)
+            l.preferredMaxLayoutWidth = w
+            let h = l.sizeThatFits(NSSize(width: w, height: CGFloat.greatestFiniteMagnitude)).height
+            l.frame = NSRect(x: 0, y: 0, width: w, height: min(h, 220))
+            l.isHidden = false
+        }
+    }
+
+    @objc func buildLaTeX(_ sender: Any?) {
+        if texContainer == nil { setPreview(true) } else { compileTeX() }
+    }
 
     @objc func scheduleRender() {
+        if texContainer != nil { scheduleTeX(); return }
         guard web != nil else { return }
         renderWork?.cancel()
         let w = DispatchWorkItem { [weak self] in self?.render() }
@@ -405,7 +508,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         switch item.action {
         case #selector(toggleWrap(_:)): item.state = Prefs.wrap ? .on : .off
         case #selector(toggleLineNumbers(_:)): item.state = Prefs.lineNumbers ? .on : .off
-        case #selector(toggleMarkdownPreview(_:)): item.state = web != nil ? .on : .off
+        case #selector(toggleMarkdownPreview(_:)): item.state = previewOn ? .on : .off
+        case #selector(buildLaTeX(_:)): return Lang.detect(document?.fileURL) == .latex
         default: break
         }
         return true
@@ -485,7 +589,8 @@ func buildMenu() -> NSMenu {
     main.addItem(submenu("表示", [
         mi("行を折り返す", Selector(("toggleWrap:")), "w", [.command, .option]),
         mi("行番号", Selector(("toggleLineNumbers:")), "l", [.command, .option]),
-        mi("Markdown プレビュー", Selector(("toggleMarkdownPreview:")), "p", [.command, .shift]),
+        mi("プレビュー（Markdown / LaTeX）", Selector(("toggleMarkdownPreview:")), "p", [.command, .shift]),
+        mi("LaTeX をビルド", Selector(("buildLaTeX:")), "b"),
         .separator(),
         mi("文字を大きく", Selector(("biggerFont:")), "="),
         mi("文字を小さく", Selector(("smallerFont:")), "-"),

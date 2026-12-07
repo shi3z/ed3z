@@ -3,7 +3,7 @@ import Cocoa
 extension Notification.Name { static let edFileChanged = Notification.Name("EdFileChanged") }
 
 enum Lang {
-    case python, rust, go, json, markdown
+    case python, rust, go, json, markdown, latex
     static func detect(_ url: URL?) -> Lang? {
         switch url?.pathExtension.lowercased() ?? "" {
         case "py", "pyw", "pyi": return .python
@@ -11,6 +11,7 @@ enum Lang {
         case "go": return .go
         case "json", "jsonl", "ndjson": return .json
         case "md", "markdown", "mdown", "mkd": return .markdown
+        case "tex", "sty", "cls", "ltx", "latex": return .latex
         default: return nil
         }
     }
@@ -281,6 +282,12 @@ final class SyntaxScanner {
         var ls = 0
         var fence: UInt16 = 0
         var fenceLen = 0
+        var inMath = false
+        func hasDD(_ a: Int, _ b: Int) -> Bool {
+            var j = a
+            while j + 1 < b { if s[j] == 36 && s[j + 1] == 36 { return true }; j += 1 }
+            return false
+        }
         while ls < n {
             let le = lineEnd(ls)
             var p = ls
@@ -293,6 +300,12 @@ final class SyntaxScanner {
                     if run >= fenceLen && p + run >= le - 0 && (p + run == le || s[p + run] == 32) {
                         emit(ls, le, .attribute); fence = 0
                     } else { emit(ls, le, .string) }
+                } else if inMath {
+                    emit(ls, le, .number)
+                    if hasDD(ls, le) { inMath = false }
+                } else if first == 36 && at(p + 1) == 36 {
+                    emit(ls, le, .number)
+                    if !hasDD(p + 2, le) { inMath = true }
                 } else if (first == 96 || first == 126) && at(p + 1) == first && at(p + 2) == first {
                     var run = 0
                     while at(p + run) == first { run += 1 }
@@ -352,6 +365,10 @@ final class SyntaxScanner {
                 var found = -1
                 while j + 1 < le { if s[j] == c && s[j + 1] == c { found = j + 2; break }; j += 1 }
                 if found > 0 { emit(i, found, .keyword); i = found } else { i += 2 }
+            } else if c == 36 && at(i + 1) != 32 && at(i + 1) != 36 && i + 1 < le {
+                var j = i + 1
+                while j < le && !(s[j] == 36 && s[j - 1] != 32 && s[j - 1] != 92) { j += 1 }
+                if j < le && !isDigit(at(j + 1)) { emit(i, j + 1, .number); i = j + 1 } else { i += 1 }
             } else if c == 91 {
                 var j = i + 1
                 while j < le && s[j] != 93 { j += 1 }
@@ -367,6 +384,70 @@ final class SyntaxScanner {
         }
     }
 
+    // MARK: LaTeX
+
+    func scanLaTeX() {
+        let isLetter: (UInt16) -> Bool = { ($0 >= 65 && $0 <= 90) || ($0 >= 97 && $0 <= 122) || $0 == 64 }
+        let argCmds: Set<String> = ["label", "ref", "eqref", "pageref", "autoref", "cref", "Cref", "cite", "citep", "citet",
+                                    "usepackage", "documentclass", "input", "include", "includegraphics", "bibliography", "bibliographystyle"]
+        var i = 0
+        while i < n {
+            let c = s[i]
+            if c == 37 { let e = lineEnd(i); emit(i, e, .comment); i = e; continue }
+            if c == 92 {
+                let nx = at(i + 1)
+                if nx == 40 || nx == 91 {                         // \( ... \)  \[ ... \]
+                    let close: UInt16 = nx == 40 ? 41 : 93
+                    var j = i + 2
+                    while j + 1 < n && !(s[j] == 92 && s[j + 1] == close) { j += 1 }
+                    let e = min(n, j + 2)
+                    emit(i, e, .number); i = e; continue
+                }
+                if isLetter(nx) {
+                    var j = i + 1
+                    while j < n && isLetter(s[j]) { j += 1 }
+                    let name = String(decoding: s[(i + 1)..<j], as: UTF16.self)
+                    if at(j) == 42 { j += 1 }
+                    emit(i, j, .keyword)
+                    i = j
+                    if name == "begin" || name == "end" {
+                        if at(i) == 123 {
+                            var k = i + 1
+                            while k < n && s[k] != 125 && s[k] != 10 { k += 1 }
+                            emit(i + 1, k, .type); i = min(k, n)
+                        }
+                    } else if argCmds.contains(name) {
+                        if at(i) == 91 {
+                            var k = i + 1
+                            while k < n && s[k] != 93 && s[k] != 10 { k += 1 }
+                            i = min(k + 1, n)
+                        }
+                        if at(i) == 123 {
+                            var k = i + 1
+                            while k < n && s[k] != 125 && s[k] != 10 { k += 1 }
+                            emit(i + 1, k, .attribute); i = min(k, n)
+                        }
+                    }
+                    continue
+                }
+                emit(i, i + 2, .keyword); i += 2; continue          // \\ \% \$ \{ ...
+            }
+            if c == 36 {
+                let dbl = at(i + 1) == 36
+                var j = i + (dbl ? 2 : 1)
+                var ok = false
+                while j < n {
+                    if s[j] == 92 { j += 2; continue }
+                    if s[j] == 10 && at(j + 1) == 10 { break }       // blank line ends the paragraph
+                    if s[j] == 36 && (!dbl || at(j + 1) == 36) { ok = true; break }
+                    j += 1
+                }
+                if ok { let e = j + (dbl ? 2 : 1); emit(i, e, .number); i = e; continue }
+            }
+            i += 1
+        }
+    }
+
     func run(_ lang: Lang) -> [(NSRange, Kind)] {
         switch lang {
         case .python: scanCode(.py)
@@ -374,6 +455,7 @@ final class SyntaxScanner {
         case .go: scanCode(.golang)
         case .json: scanJSON()
         case .markdown: scanMarkdown()
+        case .latex: scanLaTeX()
         }
         return out
     }

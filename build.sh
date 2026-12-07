@@ -4,7 +4,7 @@ cd "$(dirname "$0")"
 APP=ed3z.app
 rm -rf $APP
 mkdir -p $APP/Contents/MacOS
-swiftc -O -swift-version 5 -module-name ed3z main.swift Markdown.swift Highlighter.swift -o $APP/Contents/MacOS/ed3z
+swiftc -O -swift-version 5 -module-name ed3z main.swift Markdown.swift Highlighter.swift TeX.swift -o $APP/Contents/MacOS/ed3z
 cat > $APP/Contents/Info.plist <<'PL'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -23,7 +23,7 @@ cat > $APP/Contents/Info.plist <<'PL'
 <key>CFBundleDocumentTypes</key><array>
 <dict><key>CFBundleTypeName</key><string>Plain Text</string><key>CFBundleTypeRole</key><string>Editor</string>
 <key>NSDocumentClass</key><string>Document</string><key>LSHandlerRank</key><string>Alternate</string>
-<key>LSItemContentTypes</key><array><string>public.plain-text</string><string>public.text</string><string>public.source-code</string><string>net.daringfireball.markdown</string></array></dict>
+<key>LSItemContentTypes</key><array><string>public.plain-text</string><string>public.text</string><string>public.source-code</string><string>net.daringfireball.markdown</string><string>org.tug.tex</string><string>public.tex</string></array></dict>
 <dict><key>CFBundleTypeName</key><string>Any File</string><key>CFBundleTypeRole</key><string>Editor</string>
 <key>NSDocumentClass</key><string>Document</string><key>LSHandlerRank</key><string>None</string>
 <key>LSItemContentTypes</key><array><string>public.data</string></array></dict>
@@ -31,6 +31,7 @@ cat > $APP/Contents/Info.plist <<'PL'
 </dict></plist>
 PL
 mkdir -p $APP/Contents/Resources
+cp -R vendor/katex $APP/Contents/Resources/katex
 TMP=$(mktemp -d)
 swiftc -O tools/make_icon.swift -o $TMP/make_icon
 $TMP/make_icon $TMP/ed3z.iconset

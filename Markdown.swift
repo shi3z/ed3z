@@ -21,11 +21,18 @@ enum Markdown {
     th, td { border: 1px solid #8885; padding: 6px 12px; } th { background: #8822; }
     img { max-width: 100%; } a { color: #0a84ff; }
     input[type=checkbox] { margin-right: .4em; }
+    .math-display { display: block; overflow-x: auto; margin: 1em 0; text-align: center; }
     """
 
-    static func page() -> String {
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><base href=\"\"><style>\(css)</style></head><body><div id=\"c\"></div>"
-        + "<script>function setContent(h,b){document.querySelector('base').href=b;document.getElementById('c').innerHTML=h;}"
+    static func page(katexDir: URL? = nil) -> String {
+        var head = ""
+        if let k = katexDir, FileManager.default.fileExists(atPath: k.appendingPathComponent("katex.min.js").path) {
+            head = "<link rel=\"stylesheet\" href=\"\(k.appendingPathComponent("katex.min.css").absoluteString)\">"
+                 + "<script src=\"\(k.appendingPathComponent("katex.min.js").absoluteString)\"></script>"
+        }
+        return "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><base href=\"\">\(head)<style>\(css)</style></head><body><div id=\"c\"></div>"
+        + "<script>function renderMath(){if(typeof katex==='undefined')return;document.querySelectorAll('.math-inline,.math-display').forEach(function(e){try{katex.render(e.textContent,e,{displayMode:e.classList.contains('math-display'),throwOnError:false,strict:false});}catch(x){}});}"
+        + "function setContent(h,b){document.querySelector('base').href=b;document.getElementById('c').innerHTML=h;renderMath();}"
         + "function scrollFrac(f){var m=document.documentElement.scrollHeight-window.innerHeight;window.scrollTo(0,Math.max(0,m)*f);}</script></body></html>"
     }
 
@@ -77,6 +84,31 @@ enum Markdown {
         out += s[last...]
         s = out
 
+        // math: \( \), $$ $$ and $ $ — stashed so emphasis/link rules can't touch them
+        var maths: [String] = []
+        func stash(_ re: NSRegularExpression, display: Bool) {
+            var res = ""
+            var last = s.startIndex
+            for m in re.matches(in: s, range: NSRange(s.startIndex..., in: s)) {
+                let r = Range(m.range, in: s)!
+                res += s[last..<r.lowerBound]
+                let tex = String(s[Range(m.range(at: 1), in: s)!])
+                maths.append("<span class=\"\(display ? "math-display" : "math-inline")\">\(tex)</span>")
+                res += "\u{E002}\(maths.count - 1)\u{E003}"
+                last = r.upperBound
+            }
+            res += s[last...]
+            s = res
+        }
+        stash(rx(#"\$\$(.+?)\$\$"#), display: true)
+        stash(rx(#"\\\((.+?)\\\)"#), display: false)
+        stash(rx(#"(?<![\\$])\$(?![\s$])([^$\n]+?)(?<![\s\\])\$(?![\d$])"#), display: false)
+
+        // backslash escapes (\$ \* \_ ...) → numeric entities so no other rule sees them
+        for ch in "\\`*_{}[]()#+-.!$|~" {
+            s = s.replacingOccurrences(of: "\\" + String(ch), with: "&#\(ch.asciiValue!);")
+        }
+
         s = rep(s, rx(#"!\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;(.*?)&quot;)?\)"#), "<img alt=\"$1\" src=\"$2\" title=\"$3\">")
         s = rep(s, rx(#"\[([^\]]+)\]\(([^)\s]+)(?:\s+&quot;(.*?)&quot;)?\)"#), "<a href=\"$2\" title=\"$3\">$1</a>")
         s = rep(s, rx(#"&lt;(https?://[^\s&]+)&gt;"#), "<a href=\"$1\">$1</a>")
@@ -90,6 +122,7 @@ enum Markdown {
         s = s.replacingOccurrences(of: "href=\"javascript:", with: "href=\"#blocked:", options: .caseInsensitive)
         s = s.replacingOccurrences(of: "src=\"javascript:", with: "src=\"#blocked:", options: .caseInsensitive)
         for (i, c) in codes.enumerated() { s = s.replacingOccurrences(of: "\u{E000}\(i)\u{E001}", with: c) }
+        for (i, c) in maths.enumerated() { s = s.replacingOccurrences(of: "\u{E002}\(i)\u{E003}", with: c) }
         return s
     }
 
@@ -103,6 +136,7 @@ enum Markdown {
     private static func startsBlock(_ line: String) -> Bool {
         match(reHeading, line) != nil || match(reHR, line) != nil || match(reFence, line) != nil
             || match(reQuote, line) != nil || match(reList, line) != nil
+            || line.trimmingCharacters(in: .whitespaces).hasPrefix("$$")
     }
 
     private static func cells(_ line: String) -> [String] {
@@ -160,6 +194,24 @@ enum Markdown {
                     i += 1
                 }
                 out += "</tbody></table>\n"; continue
+            }
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("$$") || trimmed.hasPrefix("\\[") {
+                let close = trimmed.hasPrefix("$$") ? "$$" : "\\]"
+                var parts: [String] = []
+                let first = String(trimmed.dropFirst(2))
+                i += 1
+                if let r = first.range(of: close) { parts.append(String(first[..<r.lowerBound])) }
+                else {
+                    parts.append(first)
+                    while i < n {
+                        let l = lines[i]; i += 1
+                        if let r = l.range(of: close) { parts.append(String(l[..<r.lowerBound])); break }
+                        parts.append(l)
+                    }
+                }
+                out += "<div class=\"math-display\">\(escape(parts.joined(separator: "\n")))</div>\n"
+                continue
             }
             if match(reList, line) != nil { out += list(lines, &i); continue }
 
