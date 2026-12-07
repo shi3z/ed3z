@@ -80,6 +80,128 @@ final class Document: NSDocument {
 // MARK: - Text view
 
 final class EditorTextView: NSTextView {
+    weak var doc: Document?
+
+    // MARK: Images (Markdown only): paste / drag & drop → saved next to the document, inserted as ![](images/…)
+
+    static let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "heic", "tiff", "tif", "bmp", "svg"]
+
+    private var isMarkdown: Bool { Lang.detect(doc?.fileURL) == .markdown }
+
+    private func imageURLs(_ pb: NSPasteboard) -> [URL] {
+        let urls = (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+        return urls.filter { Self.imageExts.contains($0.pathExtension.lowercased()) }
+    }
+
+    private func imageData(_ pb: NSPasteboard) -> Data? {
+        guard pb.string(forType: .string) == nil, pb.availableType(from: [.fileURL]) == nil else { return nil }
+        if let d = pb.data(forType: .png) { return d }
+        if let t = pb.data(forType: .tiff), let rep = NSBitmapImageRep(data: t) { return rep.representation(using: .png, properties: [:]) }
+        return nil
+    }
+
+    private func hasDroppableImage(_ pb: NSPasteboard) -> Bool {
+        isMarkdown && (!imageURLs(pb).isEmpty || imageData(pb) != nil)
+    }
+
+    private func relativePath(of file: URL, from dir: URL) -> String? {
+        let f = file.standardizedFileURL.path, d = dir.standardizedFileURL.path + "/"
+        return f.hasPrefix(d) ? String(f.dropFirst(d.count)) : nil
+    }
+
+    private func uniqueURL(_ dir: URL, _ base: String, _ ext: String) -> URL {
+        var url = dir.appendingPathComponent(base + "." + ext)
+        var n = 1
+        while FileManager.default.fileExists(atPath: url.path) { url = dir.appendingPathComponent("\(base)-\(n).\(ext)"); n += 1 }
+        return url
+    }
+
+    /// nil = not an image paste/drop (let AppKit handle it); "" = handled but nothing to insert.
+    private func imageMarkdown(from pb: NSPasteboard) -> String? {
+        guard isMarkdown else { return nil }
+        let files = imageURLs(pb)
+        let data = files.isEmpty ? imageData(pb) : nil
+        guard !files.isEmpty || data != nil else { return nil }
+        guard let docURL = doc?.fileURL else {
+            let a = NSAlert()
+            a.messageText = "先にこのファイルを保存してください"
+            a.informativeText = "画像は Markdown ファイルと同じ場所の images フォルダに保存されます。"
+            a.runModal()
+            return ""
+        }
+        let dir = docURL.deletingLastPathComponent()
+        let assets = dir.appendingPathComponent("images")
+        let fm = FileManager.default
+        var lines: [String] = []
+        func link(_ alt: String, _ rel: String) {
+            let enc = rel.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? rel
+            lines.append("![\(alt)](\(enc))")
+        }
+        do {
+            for f in files {
+                if let rel = relativePath(of: f, from: dir) { link(f.deletingPathExtension().lastPathComponent, rel); continue }
+                try fm.createDirectory(at: assets, withIntermediateDirectories: true)
+                let dest = uniqueURL(assets, f.deletingPathExtension().lastPathComponent, f.pathExtension.lowercased())
+                try fm.copyItem(at: f, to: dest)
+                link(dest.deletingPathExtension().lastPathComponent, "images/" + dest.lastPathComponent)
+            }
+            if let d = data {
+                try fm.createDirectory(at: assets, withIntermediateDirectories: true)
+                let f = DateFormatter(); f.dateFormat = "yyyyMMdd-HHmmss"
+                let dest = uniqueURL(assets, "image-" + f.string(from: Date()), "png")
+                try d.write(to: dest)
+                link("image", "images/" + dest.lastPathComponent)
+            }
+        } catch {
+            NSAlert(error: error).runModal()
+            return ""
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// Puts the image links on their own paragraph so they never glue onto a heading / sentence.
+    private func insertImages(_ md: String) {
+        let ns = string as NSString
+        let loc = selectedRange().location
+        let before = loc > 0 && ns.character(at: loc - 1) != 10
+        let after = loc < ns.length && ns.character(at: loc) != 10
+        insertText((before ? "\n\n" : "") + md + (after ? "\n\n" : ""), replacementRange: selectedRange())
+    }
+
+    override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
+        isMarkdown ? super.readablePasteboardTypes + [.png, .tiff, .fileURL] : super.readablePasteboardTypes
+    }
+
+    override func paste(_ sender: Any?) {
+        if let md = imageMarkdown(from: .general) {
+            if !md.isEmpty { insertImages(md) }
+            return
+        }
+        super.paste(sender)
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        hasDroppableImage(sender.draggingPasteboard) ? .copy : super.draggingEntered(sender)
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        hasDroppableImage(sender.draggingPasteboard) ? .copy : super.draggingUpdated(sender)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let pb = sender.draggingPasteboard
+        if hasDroppableImage(pb) {
+            let idx = characterIndexForInsertion(at: convert(sender.draggingLocation, from: nil))
+            setSelectedRange(NSRange(location: min(idx, (string as NSString).length), length: 0))
+            if let md = imageMarkdown(from: pb) {
+                if !md.isEmpty { insertImages(md) }
+                window?.makeFirstResponder(self)
+                return true
+            }
+        }
+        return super.performDragOperation(sender)
+    }
+
     override func insertNewline(_ sender: Any?) {
         let ns = string as NSString
         let loc = selectedRange().location
@@ -237,6 +359,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         tv.isVerticallyResizable = true
         tv.isRichText = false
         tv.importsGraphics = false
+        tv.doc = document
         tv.allowsUndo = true
         tv.usesFindBar = true
         tv.isIncrementalSearchingEnabled = true
