@@ -1,4 +1,5 @@
 import Cocoa
+import WebKit
 
 // MARK: - Preferences
 
@@ -36,6 +37,10 @@ final class Document: NSDocument {
     var encoding: String.Encoding = .utf8
 
     override class var autosavesInPlace: Bool { true }
+
+    override var fileURL: URL? {
+        didSet { NotificationCenter.default.post(name: .edFileChanged, object: self) }
+    }
 
     override func makeWindowControllers() {
         addWindowController(EditorWindowController(document: self))
@@ -190,8 +195,14 @@ final class LineNumberRuler: NSRulerView {
 
 // MARK: - Window controller
 
-final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenuItemValidation {
+final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenuItemValidation, WKNavigationDelegate {
     let scrollView = NSScrollView()
+    let split = NSSplitView()
+    var web: WKWebView?
+    var webReady = false
+    var templateURL: URL?
+    var renderWork: DispatchWorkItem?
+    var highlighter: Highlighter!
     var textView: EditorTextView!
     var ruler: LineNumberRuler!
 
@@ -238,10 +249,23 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         ruler = LineNumberRuler(scrollView: scrollView, textView: tv)
         scrollView.verticalRulerView = ruler
         scrollView.hasVerticalRuler = true
-        win.contentView = scrollView
+        split.isVertical = true
+        split.dividerStyle = .thin
+        split.addArrangedSubview(scrollView)
+        win.contentView = split
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(syncScroll),
+            name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
+        NotificationCenter.default.addObserver(self, selector: #selector(scheduleRender),
+            name: NSTextStorage.didProcessEditingNotification, object: document.storage)
 
+        highlighter = Highlighter(textView: tv, document: document, clip: scrollView.contentView)
         applyPrefs()
         win.center()
+        DispatchQueue.main.async { [weak self] in self?.highlighter.schedule() }
+        if ["md", "markdown", "mdown", "mkd"].contains(document.fileURL?.pathExtension.lowercased() ?? "") {
+            DispatchQueue.main.async { [weak self] in self?.setPreview(true) }
+        }
         NotificationCenter.default.addObserver(self, selector: #selector(prefsChanged), name: .edPrefs, object: nil)
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -272,6 +296,76 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         scrollView.rulersVisible = Prefs.lineNumbers
         ruler.updateThickness()
     }
+
+    // MARK: Markdown preview
+
+    func setPreview(_ on: Bool) {
+        if on, web == nil {
+            let w = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+            w.navigationDelegate = self
+            web = w
+            split.addArrangedSubview(w)
+            split.adjustSubviews()
+            split.setPosition(split.bounds.width / 2, ofDividerAt: 0)
+            let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ed-preview-\(UUID().uuidString).html")
+            try? Markdown.page().write(to: url, atomically: true, encoding: .utf8)
+            templateURL = url
+            webReady = false
+            w.loadFileURL(url, allowingReadAccessTo: URL(fileURLWithPath: "/"))
+        } else if !on, let w = web {
+            w.navigationDelegate = nil
+            w.removeFromSuperview()
+            web = nil
+            webReady = false
+            if let u = templateURL { try? FileManager.default.removeItem(at: u) }
+            templateURL = nil
+        }
+    }
+
+    @objc func toggleMarkdownPreview(_ sender: Any?) { setPreview(web == nil) }
+
+    @objc func scheduleRender() {
+        guard web != nil else { return }
+        renderWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in self?.render() }
+        renderWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: w)
+    }
+
+    func render() {
+        guard let web, webReady, let doc = document as? Document else { return }
+        func js(_ s: String) -> String {
+            let d = (try? JSONEncoder().encode([s])) ?? Data("[\"\"]".utf8)
+            return String(decoding: d, as: UTF8.self).dropFirst().dropLast().description
+        }
+        let base = doc.fileURL?.deletingLastPathComponent().absoluteString ?? ""
+        web.evaluateJavaScript("setContent(\(js(Markdown.html(doc.storage.string))),\(js(base)));") { [weak self] _, _ in
+            self?.syncScroll()
+        }
+    }
+
+    @objc func syncScroll() {
+        guard let web, webReady else { return }
+        let clip = scrollView.contentView
+        let total = (scrollView.documentView?.frame.height ?? 0) - clip.bounds.height
+        let f = total > 0 ? min(max(clip.bounds.origin.y / total, 0), 1) : 0
+        web.evaluateJavaScript("scrollFrac(\(f));", completionHandler: nil)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { webReady = true; render() }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if action.navigationType == .linkActivated, let url = action.request.url {
+            if url.isFileURL && url.fragment != nil { decisionHandler(.allow); return }
+            if url.scheme == "http" || url.scheme == "https" || url.scheme == "mailto" || url.isFileURL { NSWorkspace.shared.open(url) }
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func windowWillClose(_ notification: Notification) { setPreview(false) }
 
     // Actions (reached through the responder chain)
     @objc func toggleWrap(_ sender: Any?) { Prefs.wrap.toggle(); Prefs.changed() }
@@ -311,6 +405,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         switch item.action {
         case #selector(toggleWrap(_:)): item.state = Prefs.wrap ? .on : .off
         case #selector(toggleLineNumbers(_:)): item.state = Prefs.lineNumbers ? .on : .off
+        case #selector(toggleMarkdownPreview(_:)): item.state = web != nil ? .on : .off
         default: break
         }
         return true
@@ -344,7 +439,7 @@ func submenu(_ title: String, _ items: [NSMenuItem]) -> NSMenuItem {
 
 func buildMenu() -> NSMenu {
     let main = NSMenu()
-    let name = "Ed"
+    let name = "ed3z"
     main.addItem(submenu(name, [
         mi("\(name) について", #selector(NSApplication.orderFrontStandardAboutPanel(_:))),
         .separator(),
@@ -390,6 +485,7 @@ func buildMenu() -> NSMenu {
     main.addItem(submenu("表示", [
         mi("行を折り返す", Selector(("toggleWrap:")), "w", [.command, .option]),
         mi("行番号", Selector(("toggleLineNumbers:")), "l", [.command, .option]),
+        mi("Markdown プレビュー", Selector(("toggleMarkdownPreview:")), "p", [.command, .shift]),
         .separator(),
         mi("文字を大きく", Selector(("biggerFont:")), "="),
         mi("文字を小さく", Selector(("smallerFont:")), "-"),

@@ -15,8 +15,8 @@ func render(_ px: Int) -> Data {
     NSColor.black.setFill(); path.fill()
     NSGraphicsContext.restoreGraphicsState()
     NSGradient(colors: [NSColor(red: 0.20, green: 0.24, blue: 0.34, alpha: 1), NSColor(red: 0.07, green: 0.08, blue: 0.12, alpha: 1)])!.draw(in: path, angle: -90)
-    let font = NSFont.monospacedSystemFont(ofSize: s * 0.40, weight: .bold)
-    let str = NSAttributedString(string: "Ed", attributes: [.font: font, .foregroundColor: NSColor(red: 0.55, green: 0.95, blue: 0.75, alpha: 1)])
+    let font = NSFont.monospacedSystemFont(ofSize: s * 0.25, weight: .bold)
+    let str = NSAttributedString(string: "ed3z", attributes: [.font: font, .foregroundColor: NSColor(red: 0.55, green: 0.95, blue: 0.75, alpha: 1)])
     let sz = str.size()
     str.draw(at: NSPoint(x: (s - sz.width) / 2 - s * 0.02, y: (s - sz.height) / 2 + s * 0.02))
     // text caret
